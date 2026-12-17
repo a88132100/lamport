@@ -70,3 +70,15 @@ A valid run must use the stated launches and lengths, complete every request,
 report full usage and have no benchmark warnings. Document any invalid attempts
 and their cause. If a compatibility change to this protocol is necessary,
 record it before starting the affected measurement.
+
+## Windows compatibility note before measurement
+
+The unscored startup probe exposed three Windows setup requirements. Use the
+FlashInfer Python package needed by this port's import path, point its cache
+and CUDA runtime to the experiment environment, and use MSVC for Triton's
+host helper. FlashInfer's optional top-k/top-p warm-up tried to build a
+sampling kernel with a missing CUDA compiler. Set
+`VLLM_USE_FLASHINFER_SAMPLER=0` for **every** server, including calibration,
+the baseline, the plan and the reverse check. The benchmark uses greedy
+decoding at temperature zero throughout. No workload, scorer, model or
+comparison flag has changed. All failures so far were before readiness.
