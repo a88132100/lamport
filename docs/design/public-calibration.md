@@ -95,7 +95,7 @@ For instance a 2880 × 2880 expert projection at TP 8 gives a 2880 × 360 local 
 
 ## Held-out accuracy
 
-`python experiments/public_calibration/evaluate.py` writes the calibrations and `results/public_calibration/summary.json`. The table reports vLLM median absolute error of mean TPOT. The in-sample column uses `in_sample_as_shipped`, including any fitted prefill efficiency.
+`python experiments/public_calibration/evaluate.py` writes the calibrations and `results/public_calibration/summary.json`. The table reports vLLM median absolute error of mean TPOT. The in-sample column uses `in_sample_as_shipped`, including any fitted prefill efficiency. On MI300X this is 13.87% (14% rounded). The first stage alone gives 13.20% (`in_sample`).
 
 | Machine | Points | Uncalibrated (bias) | In sample | Held-out run | Held-out model (p90) | Held-out model within 20% |
 |---|---|---|---|---|---|---|
@@ -124,7 +124,7 @@ For instance a 2880 × 2880 expert projection at TP 8 gives a 2880 × 360 local 
 | H100 | 82% [70, 95] | 25 µs [18, 35] | 1.2 ms [0.8, 1.9] |
 | H200 | 71% [60, 83] | 12 µs [7, 20] | 2.3 ms [1.9, 3.0] |
 | B200 | 68% [55, 84] | 25 µs [20, 30] | 0.4 ms [0.1, 2.3] |
-| MI300X | 49% [37, 65] | 8.3 µs [1.7, 40] | 3.7 ms [2.8, 4.9] |
+| MI300X | 49% [37, 65] | 8 µs [2, 40] | 3.7 ms [2.8, 4.9] |
 | MI325X | 61% [45, 84] | 1.6 µs [0, 81] | 6.6 ms [3.4, 13] |
 | MI355X | 53% [43, 66] | 29 µs [22, 38] | 1.0 ms [0.2, 4.6] |
 

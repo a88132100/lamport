@@ -102,11 +102,22 @@ fn model_spec(config_path: &str) -> PyResult<(String, String)> {
 /// Split legality for `engines` on `devices` devices (`legality-v1`): per engine its profile id
 /// (or `null` for an engine without one) and every split with its verdict, the rules a refused
 /// split breaks, the nearest legal split and model counterfactuals (`profile::explain`).
+/// With `codesign` TP sizes, also the co-design answer per engine (`EngineTarget::codesign`);
+/// `devices` 0 skips the per-split table.
 #[pyfunction]
-fn legality(config_path: &str, engines: Vec<String>, devices: u32) -> PyResult<String> {
+#[pyo3(signature = (config_path, engines, devices, codesign = vec![]))]
+#[allow(clippy::needless_pass_by_value)] // PyO3 extracts Python lists as owned Vecs
+fn legality(
+    config_path: &str,
+    engines: Vec<String>,
+    devices: u32,
+    codesign: Vec<u32>,
+) -> PyResult<String> {
     let bad = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
-    if devices == 0 {
-        return Err(PyValueError::new_err("devices must be at least 1"));
+    if devices == 0 && codesign.is_empty() {
+        return Err(PyValueError::new_err(
+            "give devices, codesign TP sizes, or both",
+        ));
     }
     let spec = ModelSpec::from_hf_config_path(config_path).map_err(|e| bad(&e))?;
     let facts = lamport_core::model::facts::CheckpointFacts::from_hf_config_path(config_path)
@@ -120,7 +131,8 @@ fn legality(config_path: &str, engines: Vec<String>, devices: u32) -> PyResult<S
             e,
             serde_json::json!({
                 "profile": target.profile_id(),
-                "splits": target.explain(&inv, devices),
+                "splits": if devices > 0 { target.explain(&inv, devices) } else { Vec::new() },
+                "codesign": target.codesign(&codesign),
             }),
         );
     }
@@ -128,6 +140,7 @@ fn legality(config_path: &str, engines: Vec<String>, devices: u32) -> PyResult<S
         "schema": "legality-v1",
         "model": spec.name,
         "devices": devices,
+        "codesign_tp": codesign,
         "engines": out,
     }))
 }
@@ -431,8 +444,13 @@ impl PyCostModel {
                         max_model_len = None, usd_per_device_hour = None,
                         workload_sha256 = None, redundant_per_rank = vec![0],
                         uneven_pp = true, launch_options_json = None,
-                        images_per_request = 0.0, exact_pp = false))]
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+                        images_per_request = 0.0, exact_pp = false, knobs = vec![]))]
+    // PyO3 extracts Python lists as owned Vecs.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value
+    )]
     fn plan(
         &self,
         base_plan_json: &str,
@@ -451,6 +469,7 @@ impl PyCostModel {
         launch_options_json: Option<&str>,
         images_per_request: f64,
         exact_pp: bool,
+        knobs: Vec<String>,
     ) -> PyResult<Option<String>> {
         use lamport_core::plan::{PlanExport, PlanIr, Provenance, Workload};
         let bad = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
@@ -480,11 +499,15 @@ impl PyCostModel {
             .iter()
             .map(|e| {
                 let engine = lamport_core::engine::Engine::parse(e).map_err(|e| bad(&e))?;
-                Ok(lamport_core::profile::EngineTarget::new(
-                    engine,
-                    &self.spec,
-                    self.facts.clone(),
-                ))
+                if knobs.iter().any(|k| k == "text_only") && images_per_request > 0.0 {
+                    return Err(PyValueError::new_err(
+                        "knob text_only: the engine would refuse image input, but the workload \
+                         sends images",
+                    ));
+                }
+                lamport_core::profile::EngineTarget::new(engine, &self.spec, self.facts.clone())
+                    .with_knobs(&knobs)
+                    .map_err(|e| bad(&e))
             })
             .collect::<PyResult<Vec<_>>>()?;
         let space = SplitSpace {
@@ -573,8 +596,7 @@ impl PyCostModel {
         opts.max_model_len = opts.max_model_len.or(max_model_len);
         let mut launch = serde_json::Map::new();
         for (e, target) in engines.iter().zip(&targets) {
-            ir.targets
-                .insert(e.clone(), target.verdict(&self.inv, &best.plan));
+            ir.targets.insert(e.clone(), target.verdict(&best.plan));
         }
         for (e, target) in engines.into_iter().zip(&targets) {
             let l = lamport_core::engine::EngineLaunch::build(&cm, &best.plan, &ir, target, &opts)
@@ -590,15 +612,15 @@ impl PyCostModel {
     }
 
     /// Why `engine` (`"vllm"` or `"sglang"`) refuses the split in `plan_json`, as a JSON list of
-    /// messages (rule id, module, source); `[]` when the engine accepts it. vLLM is judged by its
-    /// embedded profile, SGLang by its hand-coded rules (`profile::EngineTarget`).
+    /// messages (rule id, module, source); `[]` when the engine accepts it, judged by the
+    /// engine's embedded profile (`profile::EngineTarget`).
     fn engine_refusals(&self, engine: &str, plan_json: &str) -> PyResult<String> {
         let bad = |e: &dyn std::fmt::Display| PyValueError::new_err(e.to_string());
         let engine = lamport_core::engine::Engine::parse(engine).map_err(|e| bad(&e))?;
         let plan: Plan = serde_json::from_str(plan_json).map_err(|e| bad(&e))?;
         let target =
             lamport_core::profile::EngineTarget::new(engine, &self.spec, self.facts.clone());
-        serde_json::to_string(&target.refusals(&self.inv, &plan)).map_err(|e| bad(&e))
+        serde_json::to_string(&target.refusals(&plan)).map_err(|e| bad(&e))
     }
 
     /// The model's whole-unit TP dimensions (`Inventory::tp_units`), as JSON

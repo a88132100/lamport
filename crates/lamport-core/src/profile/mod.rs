@@ -17,11 +17,11 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::cost::{Inventory, Plan};
+use crate::cost::Plan;
 use crate::engine::{Engine, EngineConfig, launch_config};
 use crate::model::ModelSpec;
 use crate::model::facts::{CheckpointFacts, Quant};
-use crate::model::sharding::{Descriptor, Primitive, Role, descriptors};
+use crate::model::sharding::{Block, Descriptor, Primitive, Role, descriptors};
 use expr::{Expr, Ty, Value};
 
 /// Largest profile file accepted.
@@ -29,6 +29,9 @@ const MAX_FILE_BYTES: usize = 1 << 20;
 
 /// vLLM 0.34.0 (`engines/vllm/0.34.0.yaml`).
 pub const VLLM_0_34_0: &str = include_str!("../../../../engines/vllm/0.34.0.yaml");
+
+/// SGLang 1.0.0 (`engines/sglang/1.0.0.yaml`).
+pub const SGLANG_1_0_0: &str = include_str!("../../../../engines/sglang/1.0.0.yaml");
 
 /// A profile that failed to load.
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +60,8 @@ struct FileSelector {
     quant: Option<String>,
     #[serde(default)]
     merged: Option<bool>,
+    #[serde(default)]
+    part_of: Option<String>,
 }
 
 #[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +95,19 @@ struct FileArch {
     skip: Vec<String>,
     #[serde(default)]
     extra: Vec<FileRule>,
+    #[serde(default)]
+    groups: BTreeMap<String, String>,
+    #[serde(default)]
+    launch: Vec<FileLaunch>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileLaunch {
+    flag: Vec<String>,
+    #[serde(default)]
+    unless: Option<String>,
+    source: FileSource,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +125,41 @@ struct File {
     rules: Vec<FileRule>,
     #[serde(default)]
     architectures: BTreeMap<String, FileArch>,
+    #[serde(default)]
+    knobs: BTreeMap<String, FileKnob>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum FileKnobKind {
+    Transparent,
+    ServiceChanging,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileKnob {
+    flag: Vec<String>,
+    kind: FileKnobKind,
+    #[serde(default)]
+    supported: Vec<String>,
+    note: String,
+}
+
+/// A launch flag that changes legality (`engine-profiles.md` §6), read by rules as
+/// `knob.<name>` (true when the flag is set).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Knob {
+    /// Name, as rules read it.
+    pub name: String,
+    /// The engine argv it adds.
+    pub flag: Vec<String>,
+    /// Same service (`true`), or it changes what the engine accepts (`false`: opt-in only).
+    pub transparent: bool,
+    /// Architectures the engine supports it for; empty = all.
+    pub supported: Vec<String>,
+    /// What it does and costs.
+    pub note: String,
 }
 
 /// Which descriptors a rule applies to.
@@ -117,6 +170,8 @@ struct Selector {
     fp8_block: bool,
     /// Only merged (`Some(true)`) or unmerged (`Some(false)`) columns.
     merged: Option<bool>,
+    /// Only attention or only feed-forward tensors.
+    block: Option<Block>,
 }
 
 impl Selector {
@@ -124,6 +179,7 @@ impl Selector {
         d.primitive == self.primitive
             && (!self.fp8_block || matches!(d.quant, Quant::Fp8Block { .. }))
             && self.merged.is_none_or(|m| m == (d.parts.len() > 1))
+            && self.block.is_none_or(|b| b == d.block)
     }
 }
 
@@ -173,16 +229,36 @@ pub struct Profile {
     groups: Vec<(String, Expr)>,
     rules: Vec<Rule>,
     excluded: BTreeSet<Role>,
-    archs: BTreeMap<String, (BTreeSet<String>, Vec<Rule>)>,
+    archs: BTreeMap<String, Arch>,
+    /// Launch knobs, by name.
+    pub knobs: BTreeMap<String, Knob>,
 }
 
-const CONFIG_NAMES: [(&str, Ty); 6] = [
+/// Per-architecture exceptions: common rules skipped, extra rules, group sizes that differ from
+/// the profile's, and flags the engine needs to serve the architecture as planned.
+#[derive(Clone, Debug, Default)]
+struct Arch {
+    skip: BTreeSet<String>,
+    extra: Vec<Rule>,
+    groups: BTreeMap<String, Expr>,
+    launch: Vec<LaunchFlag>,
+}
+
+/// A flag the engine needs for an architecture, unless a knob replaces it.
+#[derive(Clone, Debug)]
+struct LaunchFlag {
+    flag: Vec<String>,
+    unless: Option<String>,
+}
+
+const CONFIG_NAMES: [(&str, Ty); 7] = [
     ("tp", Ty::Int),
     ("dp", Ty::Int),
     ("pp", Ty::Int),
     ("ep", Ty::Bool),
     ("attn_dp", Ty::Int),
     ("nnodes", Ty::Int),
+    ("redundant", Ty::Int),
 ];
 const DESCRIPTOR_NAMES: [&str; 8] = [
     "group", "part", "in_dim", "heads.q", "heads.kv", "experts", "quant.n", "quant.k",
@@ -194,6 +270,17 @@ fn config_ty(n: &str) -> Option<Ty> {
 
 fn rule_ty(n: &str) -> Option<Ty> {
     config_ty(n).or_else(|| DESCRIPTOR_NAMES.contains(&n).then_some(Ty::Int))
+}
+
+fn knob_ty(n: &str, knobs: &BTreeSet<String>) -> Option<Ty> {
+    n.strip_prefix("knob.")
+        .filter(|k| knobs.contains(*k))
+        .map(|_| Ty::Bool)
+}
+
+fn knob_value(n: &str, active: &BTreeSet<String>) -> Option<Value> {
+    n.strip_prefix("knob.")
+        .map(|k| Value::Bool(active.contains(k)))
 }
 
 fn primitive(name: &str) -> Result<Primitive, String> {
@@ -220,6 +307,7 @@ fn config_value(c: &EngineConfig, n: &str) -> Option<Value> {
         "ep" => Value::Bool(c.ep),
         "attn_dp" => Value::Int(u64::from(c.attn_dp)),
         "nnodes" => Value::Int(u64::from(c.nnodes)),
+        "redundant" => Value::Int(u64::from(c.redundant)),
         _ => return None,
     })
 }
@@ -251,6 +339,7 @@ fn read_file(text: &str) -> Result<File, ProfileError> {
 fn compile(
     r: &FileRule,
     group_names: &BTreeSet<&str>,
+    knob_names: &BTreeSet<String>,
     ids: &mut BTreeSet<String>,
 ) -> Result<Rule, ProfileError> {
     let bad = |m: String| ProfileError::Invalid(m);
@@ -262,7 +351,7 @@ fn compile(
         return Err(at(format!("unknown group {:?}", r.group)));
     }
     let check = expr::parse(&r.check).map_err(at)?;
-    match expr::check(&check, &rule_ty) {
+    match expr::check(&check, &|n| rule_ty(n).or_else(|| knob_ty(n, knob_names))) {
         Ok(Ty::Bool) => {}
         Ok(t) => return Err(at(format!("check is {t:?}, expected Bool"))),
         Err(m) => return Err(at(m)),
@@ -271,6 +360,12 @@ fn compile(
         None => false,
         Some("fp8_block") => true,
         Some(o) => return Err(at(format!("unknown quant selector {o:?}"))),
+    };
+    let block = match r.on.part_of.as_deref() {
+        None => None,
+        Some("attention") => Some(Block::Attention),
+        Some("ffn") => Some(Block::Ffn),
+        Some(o) => return Err(at(format!("unknown part_of {o:?} (attention, ffn)"))),
     };
     let unchecked = r.effect == FileEffect::RefuseUnchecked;
     if unchecked && r.reason.is_none() {
@@ -282,6 +377,7 @@ fn compile(
             primitive: primitive(&r.on.primitive).map_err(at)?,
             fp8_block,
             merged: r.on.merged,
+            block,
         },
         group: r.group.clone(),
         check,
@@ -289,6 +385,56 @@ fn compile(
         unchecked,
         reason: r.reason.clone(),
         source: format!("{} {}: {}", r.source.file, r.source.symbol, r.source.cond),
+    })
+}
+
+/// Compile a group-size expression: an Int over the engine config and the knobs.
+fn compile_group(at: &str, src: &str, knobs: &BTreeSet<String>) -> Result<Expr, ProfileError> {
+    let bad = |m: String| ProfileError::Invalid(format!("{at}: {m}"));
+    let e = expr::parse(src).map_err(bad)?;
+    match expr::check(&e, &|n| config_ty(n).or_else(|| knob_ty(n, knobs))) {
+        Ok(Ty::Int) => Ok(e),
+        Ok(t) => Err(bad(format!("is {t:?}, expected Int"))),
+        Err(m) => Err(bad(m)),
+    }
+}
+
+/// Compile one architecture's exceptions, given its compiled extra rules: group overrides of
+/// known groups, and launch flags with a source and, if any, a known replacing knob.
+fn compile_arch(
+    name: &str,
+    a: &FileArch,
+    extra: Vec<Rule>,
+    group_names: &BTreeSet<&str>,
+    knob_names: &BTreeSet<String>,
+) -> Result<Arch, ProfileError> {
+    let bad = |m: String| ProfileError::Invalid(format!("architectures.{name}: {m}"));
+    let mut groups = BTreeMap::new();
+    for (g, src) in &a.groups {
+        if !group_names.contains(g.as_str()) {
+            return Err(bad(format!("overrides unknown group {g:?}")));
+        }
+        let at = format!("architectures.{name}.groups.{g}");
+        groups.insert(g.clone(), compile_group(&at, src, knob_names)?);
+    }
+    let mut launch = Vec::new();
+    for l in &a.launch {
+        if l.flag.is_empty() || l.source.file.is_empty() {
+            return Err(bad("a launch flag needs a flag and a source".to_owned()));
+        }
+        if let Some(k) = l.unless.as_ref().filter(|k| !knob_names.contains(*k)) {
+            return Err(bad(format!("launch flag unless unknown knob {k:?}")));
+        }
+        launch.push(LaunchFlag {
+            flag: l.flag.clone(),
+            unless: l.unless.clone(),
+        });
+    }
+    Ok(Arch {
+        skip: a.skip.iter().cloned().collect(),
+        extra,
+        groups,
+        launch,
     })
 }
 
@@ -307,6 +453,7 @@ pub(crate) fn check_rule(
     d: &Descriptor,
     group: u64,
     cfg: &EngineConfig,
+    knobs: &BTreeSet<String>,
     ov: &Override,
 ) -> Result<bool, String> {
     let (qn, qk) = match d.quant {
@@ -314,17 +461,22 @@ pub(crate) fn check_rule(
         _ => (0, 0),
     };
     let env = |n: &str| {
-        config_value(cfg, n).or(Some(Value::Int(match n {
-            "group" => group,
-            "part" => ov.part.unwrap_or(d.parts[0]),
-            "in_dim" => ov.in_dim.unwrap_or(d.in_dim),
-            "heads.q" => ov.heads_q.unwrap_or(u64::from(d.heads.q)),
-            "heads.kv" => ov.heads_kv.unwrap_or(u64::from(d.heads.kv)),
-            "experts" => u64::from(d.experts),
-            "quant.n" => qn,
-            "quant.k" => qk,
-            _ => return None,
-        })))
+        // Lazily: a name that isn't a descriptor field must fall through, not short-circuit.
+        config_value(cfg, n)
+            .or_else(|| knob_value(n, knobs))
+            .or_else(|| {
+                Some(Value::Int(match n {
+                    "group" => group,
+                    "part" => ov.part.unwrap_or(d.parts[0]),
+                    "in_dim" => ov.in_dim.unwrap_or(d.in_dim),
+                    "heads.q" => ov.heads_q.unwrap_or(u64::from(d.heads.q)),
+                    "heads.kv" => ov.heads_kv.unwrap_or(u64::from(d.heads.kv)),
+                    "experts" => u64::from(d.experts),
+                    "quant.n" => qn,
+                    "quant.k" => qk,
+                    _ => return None,
+                }))
+            })
     };
     match expr::eval(&rule.check, &env)? {
         Value::Bool(b) => Ok(b),
@@ -352,18 +504,15 @@ impl Profile {
         if f.platforms.is_empty() {
             return Err(bad("platforms: list at least one".to_owned()));
         }
+        let knob_names: BTreeSet<String> = f.knobs.keys().cloned().collect();
         let mut groups = Vec::new();
         for (name, src) in &f.groups {
-            let e = expr::parse(src).map_err(|m| bad(format!("groups.{name}: {m}")))?;
-            match expr::check(&e, &config_ty) {
-                Ok(Ty::Int) => groups.push((name.clone(), e)),
-                Ok(t) => return Err(bad(format!("groups.{name}: is {t:?}, expected Int"))),
-                Err(m) => return Err(bad(format!("groups.{name}: {m}"))),
-            }
+            let e = compile_group(&format!("groups.{name}"), src, &knob_names)?;
+            groups.push((name.clone(), e));
         }
         let group_names: BTreeSet<&str> = f.groups.keys().map(String::as_str).collect();
         let mut ids = BTreeSet::new();
-        let mut compile = |r: &FileRule| compile(r, &group_names, &mut ids);
+        let mut compile = |r: &FileRule| compile(r, &group_names, &knob_names, &mut ids);
         let rules = f
             .rules
             .iter()
@@ -383,7 +532,10 @@ impl Profile {
                     )));
                 }
             }
-            archs.insert(name.clone(), (a.skip.iter().cloned().collect(), extra));
+            archs.insert(
+                name.clone(),
+                compile_arch(name, a, extra, &group_names, &knob_names)?,
+            );
         }
         let excluded = f
             .exclude_roles
@@ -407,6 +559,22 @@ impl Profile {
             rules,
             excluded,
             archs,
+            knobs: f
+                .knobs
+                .iter()
+                .map(|(name, k)| {
+                    (
+                        name.clone(),
+                        Knob {
+                            name: name.clone(),
+                            flag: k.flag.clone(),
+                            transparent: k.kind == FileKnobKind::Transparent,
+                            supported: k.supported.clone(),
+                            note: k.note.clone(),
+                        },
+                    )
+                })
+                .collect(),
         })
     }
 
@@ -420,6 +588,27 @@ impl Profile {
         PROFILE
             .get_or_init(|| Arc::new(Self::parse(VLLM_0_34_0).expect("embedded profile loads")))
             .clone()
+    }
+
+    /// The embedded SGLang 1.0.0 profile, parsed once per process.
+    ///
+    /// # Panics
+    /// Never: a build test loads every embedded profile.
+    #[must_use]
+    pub fn sglang_1_0_0() -> Arc<Self> {
+        static PROFILE: std::sync::OnceLock<Arc<Profile>> = std::sync::OnceLock::new();
+        PROFILE
+            .get_or_init(|| Arc::new(Self::parse(SGLANG_1_0_0).expect("embedded profile loads")))
+            .clone()
+    }
+
+    /// The newest embedded profile for `engine`.
+    #[must_use]
+    pub fn newest(engine: Engine) -> Arc<Self> {
+        match engine {
+            Engine::Vllm => Self::vllm_0_34_0(),
+            Engine::Sglang => Self::sglang_1_0_0(),
+        }
     }
 
     /// Profile id, `engine@version`.
@@ -441,7 +630,19 @@ impl Profile {
         facts: &CheckpointFacts,
         plan: &Plan,
     ) -> Vec<Refusal> {
-        let (cfg, sizes, mut out) = self.group_sizes(plan);
+        self.refusals_with(descriptors, facts, plan, &BTreeSet::new())
+    }
+
+    /// [`Self::refusals`] with the launch knobs in `knobs` set.
+    #[must_use]
+    pub fn refusals_with(
+        &self,
+        descriptors: &[Descriptor],
+        facts: &CheckpointFacts,
+        plan: &Plan,
+        knobs: &BTreeSet<String>,
+    ) -> Vec<Refusal> {
+        let (cfg, sizes, mut out) = self.group_sizes(plan, facts, knobs);
         for rule in self.active_rules(facts) {
             let Some(&group) = sizes.get(rule.group.as_str()) else {
                 continue;
@@ -460,7 +661,7 @@ impl Profile {
                         part: Some(part),
                         ..Override::default()
                     };
-                    let detail = match check_rule(rule, d, group, &cfg, &ov) {
+                    let detail = match check_rule(rule, d, group, &cfg, knobs, &ov) {
                         Ok(true) => continue,
                         Ok(false) => format!("{} fails", rule.id),
                         Err(m) => format!("{} cannot be evaluated: {m}", rule.id),
@@ -477,14 +678,23 @@ impl Profile {
         out
     }
 
-    /// One instance's config and the group sizes for `plan`; refusals for any group size that
-    /// can't be evaluated.
-    fn group_sizes(&self, plan: &Plan) -> (EngineConfig, BTreeMap<&str, u64>, Vec<Refusal>) {
+    /// One instance's config and the group sizes for `plan` (the architecture's overrides in
+    /// place of the profile's groups); refusals for any group size that can't be evaluated.
+    fn group_sizes(
+        &self,
+        plan: &Plan,
+        facts: &CheckpointFacts,
+        knobs: &BTreeSet<String>,
+    ) -> (EngineConfig, BTreeMap<&str, u64>, Vec<Refusal>) {
         let (_, cfg) = launch_config(plan, self.engine, None);
         let mut sizes = BTreeMap::new();
         let mut out = Vec::new();
+        let overrides = self.archs.get(&facts.architecture).map(|a| &a.groups);
         for (name, e) in &self.groups {
-            match expr::eval(e, &|n: &str| config_value(&cfg, n)) {
+            let e = overrides.and_then(|o| o.get(name)).unwrap_or(e);
+            match expr::eval(e, &|n: &str| {
+                config_value(&cfg, n).or_else(|| knob_value(n, knobs))
+            }) {
                 Ok(Value::Int(n)) => {
                     sizes.insert(name.as_str(), n);
                 }
@@ -505,7 +715,7 @@ impl Profile {
         let (skip, extra) = self
             .archs
             .get(&facts.architecture)
-            .map_or((None, &[][..]), |(s, e)| (Some(s), e.as_slice()));
+            .map_or((None, &[][..]), |a| (Some(&a.skip), a.extra.as_slice()));
         self.rules
             .iter()
             .filter(move |r| skip.is_none_or(|s| !s.contains(&r.id)))
@@ -519,21 +729,22 @@ impl Profile {
 
 /// One engine a plan must launch on, with what the search needs to judge a split for it: the
 /// engine's newest embedded profile and the model's sharding descriptors and checkpoint facts.
-/// An engine without a profile yet (SGLang, until rollout step R4) falls back to the hand-coded
-/// [`crate::engine::refusals`].
 #[derive(Clone, Debug)]
 pub struct EngineTarget {
     /// The engine.
     pub engine: Engine,
-    profile: Option<Arc<Profile>>,
+    profile: Arc<Profile>,
     descriptors: Arc<Vec<Descriptor>>,
     facts: Arc<CheckpointFacts>,
+    /// Launch knobs set for this plan (opted in; none by default).
+    knobs: BTreeSet<String>,
 }
 
 impl PartialEq for EngineTarget {
     fn eq(&self, o: &Self) -> bool {
         self.engine == o.engine
-            && self.profile_id() == o.profile_id()
+            && self.knobs == o.knobs
+            && self.profile.sha256 == o.profile.sha256
             && self.descriptors == o.descriptors
             && self.facts == o.facts
     }
@@ -543,37 +754,98 @@ impl Eq for EngineTarget {}
 
 impl EngineTarget {
     /// `engine` for the model `spec` with checkpoint `facts`, on the engine's newest embedded
-    /// profile (vLLM 0.34.0; none yet for SGLang).
+    /// profile (vLLM 0.34.0, SGLang 1.0.0).
     #[must_use]
     pub fn new(engine: Engine, spec: &ModelSpec, facts: CheckpointFacts) -> Self {
-        let profile = match engine {
-            Engine::Vllm => Some(Profile::vllm_0_34_0()),
-            Engine::Sglang => None,
-        };
         Self {
             engine,
-            profile,
+            profile: Profile::newest(engine),
             descriptors: Arc::new(descriptors(spec, &facts)),
             facts: Arc::new(facts),
+            knobs: BTreeSet::new(),
         }
     }
 
-    /// The profile's id (`vllm@0.34.0`), if the engine has one.
+    /// This target with the launch knobs `names` set.
+    ///
+    /// # Errors
+    /// A knob the profile doesn't declare, or doesn't support for this architecture.
+    pub fn with_knobs(mut self, names: &[String]) -> Result<Self, String> {
+        for n in names {
+            let k = self
+                .profile
+                .knobs
+                .get(n)
+                .ok_or_else(|| format!("{}: no launch knob {n:?}", self.profile_id()))?;
+            if !k.supported.is_empty() && !k.supported.contains(&self.facts.architecture) {
+                return Err(format!(
+                    "knob {n:?} isn't supported for {} on {}",
+                    self.facts.architecture,
+                    self.profile_id()
+                ));
+            }
+            self.knobs.insert(n.clone());
+        }
+        Ok(self)
+    }
+
+    /// The knobs set, with their flags and notes, for the launch settings.
     #[must_use]
-    pub fn profile_id(&self) -> Option<String> {
-        self.profile.as_ref().map(|p| p.id())
+    pub fn active_knobs(&self) -> Vec<Knob> {
+        self.knobs
+            .iter()
+            .filter_map(|n| self.profile.knobs.get(n).cloned())
+            .collect()
+    }
+
+    /// Flags the engine needs to serve this architecture as planned (SGLang serves Gemma 3 and
+    /// Llama 4 text-only unless asked for images), less those a set knob replaces.
+    #[must_use]
+    pub fn launch_flags(&self) -> Vec<Vec<String>> {
+        self.profile
+            .archs
+            .get(&self.facts.architecture)
+            .map_or_else(Vec::new, |a| {
+                a.launch
+                    .iter()
+                    .filter(|l| l.unless.as_ref().is_none_or(|k| !self.knobs.contains(k)))
+                    .map(|l| l.flag.clone())
+                    .collect()
+            })
+    }
+
+    /// Knobs, not yet set, that this architecture supports and that alone make the engine
+    /// accept `plan`.
+    #[must_use]
+    pub fn knob_fixes(&self, plan: &Plan) -> Vec<Knob> {
+        let p = &self.profile;
+        p.knobs
+            .values()
+            .filter(|k| !self.knobs.contains(&k.name))
+            .filter(|k| k.supported.is_empty() || k.supported.contains(&self.facts.architecture))
+            .filter(|k| {
+                let mut with = self.knobs.clone();
+                with.insert(k.name.clone());
+                p.refusals_with(&self.descriptors, &self.facts, plan, &with)
+                    .is_empty()
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The profile's id (`vllm@0.34.0`).
+    #[must_use]
+    pub fn profile_id(&self) -> String {
+        self.profile.id()
     }
 
     /// Why the engine refuses `plan`, one message per broken rule (first module it fails on,
-    /// and the rule's source); empty when the engine accepts it. `model` serves the hand-coded
-    /// fallback of an engine without a profile.
+    /// and the rule's source); empty when the engine accepts it.
     #[must_use]
-    pub fn refusals(&self, model: &Inventory, plan: &Plan) -> Vec<String> {
-        let Some(p) = &self.profile else {
-            return crate::engine::refusals(model, plan, self.engine);
-        };
+    pub fn refusals(&self, plan: &Plan) -> Vec<String> {
+        let p = &self.profile;
         let mut seen = BTreeSet::new();
-        p.refusals(&self.descriptors, &self.facts, plan)
+        p.refusals_with(&self.descriptors, &self.facts, plan, &self.knobs)
             .into_iter()
             .filter(|r| seen.insert(r.rule.clone()))
             .map(|r| {
@@ -590,37 +862,27 @@ impl EngineTarget {
 
     /// Whether the engine runs `plan`.
     #[must_use]
-    pub fn accepts(&self, model: &Inventory, plan: &Plan) -> bool {
-        match &self.profile {
-            Some(p) => p.refusals(&self.descriptors, &self.facts, plan).is_empty(),
-            None => crate::engine::refusals(model, plan, self.engine).is_empty(),
-        }
+    pub fn accepts(&self, plan: &Plan) -> bool {
+        self.profile
+            .refusals_with(&self.descriptors, &self.facts, plan, &self.knobs)
+            .is_empty()
     }
-}
 
-impl EngineTarget {
     /// This engine's verdict on `plan`, for the plan IR's `targets` map.
     #[must_use]
-    pub fn verdict(&self, model: &Inventory, plan: &Plan) -> crate::plan::TargetVerdict {
-        let rules: Vec<String> = match &self.profile {
-            Some(p) => {
-                let mut seen = BTreeSet::new();
-                p.refusals(&self.descriptors, &self.facts, plan)
-                    .into_iter()
-                    .filter_map(|r| seen.insert(r.rule.clone()).then_some(r.rule))
-                    .collect()
-            }
-            None => self
-                .refusals(model, plan)
-                .iter()
-                .map(|_| "hand_coded".to_owned())
-                .collect(),
-        };
+    pub fn verdict(&self, plan: &Plan) -> crate::plan::TargetVerdict {
+        let p = &self.profile;
+        let mut seen = BTreeSet::new();
+        let rules: Vec<String> = p
+            .refusals_with(&self.descriptors, &self.facts, plan, &self.knobs)
+            .into_iter()
+            .filter_map(|r| seen.insert(r.rule.clone()).then_some(r.rule))
+            .collect();
         crate::plan::TargetVerdict {
             legal: rules.is_empty(),
             rules,
-            profile_id: self.profile_id(),
-            profile_sha256: self.profile.as_ref().map(|p| p.sha256.clone()),
+            profile_id: Some(p.id()),
+            profile_sha256: Some(p.sha256.clone()),
         }
     }
 }
