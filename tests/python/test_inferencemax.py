@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -66,6 +65,23 @@ def test_same_run_different_workloads_share_holdout(tmp_path: Path) -> None:
         write.assert_not_called()
 
 
+def test_stale_download_stops_before_the_first_refit(tmp_path: Path) -> None:
+    # A pre-update MI355X snapshot has DeepSeek only. No other machine file should be touched.
+    row = _row(model="dsr1", precision="fp8", run_url=fetcher.RUN + "26486957776/attempts/1")
+    corpus = tmp_path / "stale.yaml"
+    corpus.write_text(json.dumps({"points": fetcher.select(R1, [row])}), encoding="utf-8")
+    loaded = public.load_corpus(corpus)
+    assert len(loaded) == 3
+    with (
+        patch.object(public, "load_corpus", return_value=loaded),
+        patch.object(evaluate, "SGLANG_SHIPPED", {MACHINE}),
+        patch.object(evaluate, "evaluate") as refit,
+    ):
+        with pytest.raises(ValueError, match=r"mi355x8-xgmi.*fetch_inferencemax\.py"):
+            evaluate.main()
+        refit.assert_not_called()
+
+
 def test_fp8_checkpoint_does_not_imply_fp8_kv() -> None:
     qwen = _row(precision="fp8", run_url=fetcher.RUN + "22208540106/attempts/2")
     r1 = _row(model="dsr1", precision="fp8", run_url=fetcher.RUN + "26486957776/attempts/1")
@@ -98,8 +114,9 @@ def test_qwen_requires_verified_launch(change: dict[str, Any]) -> None:
     assert fetcher.select(QWEN, [_row(**change)]) == []
 
 
-def test_as_of_date_is_sent_to_the_api() -> None:
+@pytest.mark.parametrize("name", list(fetcher.MODELS))
+def test_default_fetch_uses_the_shared_snapshot(name: str) -> None:
     with patch("urllib.request.urlopen") as request:
         request.return_value.__enter__.return_value.read.return_value = b"[]"
-        assert fetcher.fetch(QWEN, datetime.date(2026, 12, 17)) == []
-        assert request.call_args.args[0].full_url == fetcher.API + QWEN + "&date=2026-12-17"
+        assert fetcher.fetch(name) == []
+        assert request.call_args.args[0].full_url == fetcher.API + name + "&date=2026-12-17"

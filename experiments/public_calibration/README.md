@@ -16,21 +16,21 @@ request lengths and serving overhead. The existing shipped calibration stays fix
 so only the **additional** fit is held out. Each fold discards its temporary fits.
 This command never writes the high-load replay or calls its scorer.
 
-On snapshot SHA-256 `ef299d1d6b9c969f6f82c64a2c9a33df532fde4e7c1bddfdaed756560f5b0c46`,
+On the 2026-12-17 snapshot (file SHA-256 `1f3d4d43879534380871865a126bd4a5796326b1efc58608d743bbbfcab3a2ed`),
 four of twelve sweeps had a usable fit from another sweep. Values are the median of
 absolute relative errors over the **profiled rows** of each held-out run.
 
 | Held-out run | Workload (nominal input/output) | Profiled / paired | Shipped | Profile |
 | --- | --- | ---: | ---: | ---: |
-| 18924448230 | Llama 70B 1024/1024 | 93 / 93 | 21.17% | 16.38% |
-| 18924487526 | Llama 70B 8192/1024 | 93 / 93 | 19.76% | 12.60% |
-| 18924543242 | Llama 70B 1024/8192 | 93 / 93 | 19.23% | 14.55% |
-| 22865945355 | gpt-oss-120b 1024/8192 | 9 / 23 | 7.68% | 12.03% |
+| 18924448230 | Llama 70B 1024/1024 | 93 / 93 | 20.39% | 16.38% |
+| 18924487526 | Llama 70B 8192/1024 | 93 / 93 | 15.93% | 13.07% |
+| 18924543242 | Llama 70B 1024/8192 | 93 / 93 | 16.17% | 14.53% |
+| 22865945355 | gpt-oss-120b 1024/8192 | 9 / 23 | 7.14% | 11.06% |
 
 All three Llama sweeps were published on the same day with empty image tags. Each
 Llama fit used the other two sweeps. The gpt-oss fit used one. Across all 454 rows,
 166 used the shipped fallback. None were skipped. The pooled median went from
-23.28% to 19.41%, including fallback. Pooling hides regressions. For instance,
+20.83% to 18.48%, including fallback. Pooling hides regressions. For instance,
 on B200 Llama FP8 it rose from 19.00% to 21.45%, and on NVFP4 from 7.04% to
 10.14%. This tests transfer across workloads at low load. It does not establish
 transfer to a different image, a later date or higher concurrency.
@@ -77,7 +77,7 @@ This experiment leaves the default replay unchanged.
 Reproduce the 8× MI355X decode fit without writing any other calibration.
 
 ```sh
-python experiments/public_calibration/fetch_inferencemax.py --as-of 2026-12-17
+python experiments/public_calibration/fetch_inferencemax.py
 lamport calibrate public calibrations/public/corpus/inferencemax.yaml \
   --machine mi355x8-xgmi --engine sglang --held-out -o mi355x-check.yaml
 ```

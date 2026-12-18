@@ -1,6 +1,6 @@
 """Download the InferenceMAX fit set from SemiAnalysis's public API.
 
-Usage: ``python experiments/public_calibration/fetch_inferencemax.py [--as-of YYYY-MM-DD]``
+Usage: ``python experiments/public_calibration/fetch_inferencemax.py``
 
 Writes ``calibrations/public/corpus/inferencemax.yaml`` (git-ignored): the corpus is not
 redistributed, because InferenceMAX states no licence for its result data. Its code repository
@@ -15,14 +15,12 @@ records the mean, 0.9L. Repeated runs of one configuration on one engine image k
 Metrics: mean TPOT (decode fit), median TTFT (prefill fit) and output throughput
 (validation only, ``serving.py``), one point each per run.
 
-The API defaults to current history. Use ``--as-of 2026-12-17`` to recover the MI355X SGLang
-snapshot. The run allowlist there covers only launches with verified checkpoint and KV formats.
+Every model uses the same 2026-12-17 API snapshot for serving, transfer and SGLang calibration.
+For MI355X SGLang, retain only launches with verified checkpoint and KV formats.
 """
 
 from __future__ import annotations
 
-import argparse
-import datetime
 import json
 import sys
 import urllib.parse
@@ -33,6 +31,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "calibrations" / "public" / "corpus" / "inferencemax.yaml"
 API = "https://inferencex.semianalysis.com/api/v1/benchmarks?model="
+SNAPSHOT = "2026-12-17"
 QWEN = "qwen3.5-397b-a17b"
 MODELS = {  # API model name -> (record model, Lamport model)
     "Llama-3.3-70B-Instruct-FP8": ("llama70b", "llama-3.1-70b"),
@@ -65,10 +64,8 @@ MI355X_SGLANG = {  # producing run/attempt -> (record model, weight format, KV f
 }
 
 
-def fetch(name: str, as_of: datetime.date | None = None) -> list[dict[str, Any]]:
-    url = API + urllib.parse.quote(name)
-    if as_of is not None:
-        url += "&date=" + as_of.isoformat()
+def fetch(name: str) -> list[dict[str, Any]]:
+    url = API + urllib.parse.quote(name) + "&date=" + SNAPSHOT
     req = urllib.request.Request(url, headers={"User-Agent": "lamport-calibration-fetch"})
     with urllib.request.urlopen(req, timeout=60) as r:
         data = json.loads(r.read().decode("utf-8"))
@@ -160,10 +157,7 @@ def select(name: str, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Download the public InferenceMAX corpus.")
-    parser.add_argument("--as-of", type=datetime.date.fromisoformat, metavar="YYYY-MM-DD")
-    args = parser.parse_args()
-    points = [p for name in MODELS for p in select(name, fetch(name, args.as_of))]
+    points = [p for name in MODELS for p in select(name, fetch(name))]
     OUT.parent.mkdir(parents=True, exist_ok=True)
     head = (
         "# SemiAnalysis InferenceMAX (InferenceX) results, downloaded by\n"
