@@ -945,6 +945,7 @@ impl CostModel<'_> {
                 }
             }
         } else {
+            static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
             // One caller and at most two neighbours bound memory and speculative work.
             let workers = if n > 1 && prune && space.stages == Stages::Rebalanced && tie_band > 0.0
             {
@@ -956,6 +957,7 @@ impl CostModel<'_> {
                 cm: self,
                 state,
                 mode,
+                gate: &WINDOW,
                 workers,
                 ready: std::collections::VecDeque::new(),
             };
@@ -1104,6 +1106,7 @@ struct Lookahead<'c, 'a> {
     cm: &'c CostModel<'a>,
     state: &'c State,
     mode: Mode,
+    gate: &'c std::sync::Mutex<()>,
     workers: usize,
     ready: std::collections::VecDeque<Option<Placed>>,
 }
@@ -1124,12 +1127,11 @@ impl Lookahead<'_, '_> {
     ) -> Result<Option<Placed>, CostError> {
         // HiGHS owns a thread-local scheduler. Avoid multiplying extra solvers
         // for callers already searching in parallel. Never wait for this lock.
-        static WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let current = || ctx.place_for_stages(plan, gst);
         if !self.ready.is_empty() || rest.first().is_none_or(|x| x.0 >= limit) {
             return current();
         }
-        let Ok(_permit) = WINDOW.try_lock() else {
+        let Ok(_permit) = self.gate.try_lock() else {
             return current();
         };
         let (cm, state, mode) = (self.cm, self.state, self.mode);
@@ -1562,6 +1564,76 @@ mod tests {
             );
             assert_eq!(got_b.ties.len(), want_b.ties.len());
         }
+    }
+
+    #[test]
+    fn lookahead_queues_a_neighbour_only_with_a_permit() {
+        // One worker even on a single CPU, with a private permit so other
+        // concurrently running searches cannot turn this into a serial test.
+        let gate = std::sync::Mutex::new(());
+        let m = two_tier_machine(4, 30e9, 1e12, 1e10, 1e6);
+        let inv = homogeneous_inventory(4, 5_000_000_000, 7_500_000, 1_000, true);
+        let cm = CostModel::new(
+            &inv,
+            &m,
+            Calib {
+                reserve_fraction: std::collections::BTreeMap::new(),
+                ..Calib::default()
+            },
+        );
+        let state = State {
+            contexts: vec![1.0; 2],
+            ..State::default()
+        };
+        let first = Plan {
+            dp: 2,
+            pp: 2,
+            weight_format: NumFormat::Bf16,
+            kv_format: NumFormat::Bf16,
+            ..Plan::default()
+        };
+        let next = Plan {
+            dp: 1,
+            pp: 4,
+            ..first.clone()
+        };
+        let mode = Mode::Hal;
+        let gst = group_state(&state, &first);
+        let padded = cm.padded(&gst).expect("padded");
+        let ctx = PlacementContext::new(&cm, &first, &padded, mode).expect("context");
+        let rest = [(cm.split_bound(&next, &state).expect("bound"), 1, next)];
+        let mut window = Lookahead {
+            cm: &cm,
+            state: &state,
+            mode,
+            gate: &gate,
+            workers: 1,
+            ready: std::collections::VecDeque::new(),
+        };
+        let run = |w: &mut Lookahead<'_, '_>| {
+            w.place(&ctx, &first, &gst, &rest, f64::INFINITY)
+                .expect("placement")
+                .expect("feasible")
+        };
+
+        let held = gate.lock().expect("private permit");
+        let serial = run(&mut window);
+        assert!(window.ready.is_empty());
+        drop(held);
+
+        let concurrent = run(&mut window);
+        assert_eq!(concurrent.plan, serial.plan);
+        assert_eq!(concurrent.step, serial.step);
+        let queued = window.advance().expect("worker placed the next split");
+        assert!(window.ready.is_empty());
+        let expected = cm
+            .place(&rest[0].2, &group_state(&state, &rest[0].2), mode)
+            .expect("serial neighbour")
+            .expect("feasible");
+        assert_ne!(serial.plan, expected.plan);
+        assert_eq!(queued.plan, expected.plan);
+        assert_eq!(queued.step, expected.step);
+        assert_eq!(queued.objective_s.to_bits(), expected.objective_s.to_bits());
     }
 
     #[test]
