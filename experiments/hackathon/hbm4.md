@@ -138,7 +138,7 @@ from runpy import run_path
 
 case = run_path("tests/python/test_silicon_n7_hbm4.py")
 run, bw, peak = case["_resident"], case["BANDWIDTH"], 24 * case["ARRAY"]
-for memory, compute in [(1, 1), (.90, 1), (.90, .95), (.85, 1), (1, .90)]:
+for memory, compute in [(1, 1), (0.90, 1), (0.90, 0.95), (0.85, 1), (1, 0.90)]:
     step = run(96 * 2**30, bw * memory, peak * compute)
     assert step["feasible"] and step["realisable_engine"]
     print(memory, compute, round(step["tpot"] * 1000, 3))
